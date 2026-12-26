@@ -4,10 +4,8 @@ leveldb - writeAsync is FIFO linearizable with reads, iterators, snapshots and f
 <?php include 'skipif.inc'; ?>
 --FILE--
 <?php
-include 'leveldb.inc';
-cleanup_leveldb_on_shutdown();
-
-$db = new LevelDB(LEVELDB_TEST_NAME);
+$leveldb_path = __DIR__ . '/leveldb-write-async.test-db';
+$db = new LevelDB($leveldb_path);
 
 // 1. Queued async writes with consume=true are immediately visible on get() via read barrier
 for ($i = 0; $i < 200; ++$i) {
@@ -43,6 +41,11 @@ $it = $db->getIterator();
 $it->seek("z_last");
 var_dump($it->valid() && $it->key() === "z_last" && $it->current() === "ok");
 unset($it, $db);
+?>
+--CLEAN--
+<?php
+$leveldb_path = __DIR__ . '/leveldb-write-async.test-db';
+LevelDB::destroy($leveldb_path);
 ?>
 --EXPECT--
 bool(true)
