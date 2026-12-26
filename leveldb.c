@@ -29,6 +29,14 @@
 #include "php_leveldb.h"
 
 #include <leveldb/c.h>
+#ifdef PHP_WIN32
+#include <windows.h>
+#include <process.h>
+#else
+#include <pthread.h>
+#endif
+
+#define LEVELDB_ASYNC_MAX_QUEUED 256
 
 #define LEVELDB_CHECK_OPEN_BASEDIR(file) \
 	if (php_check_open_basedir((file))){ \
@@ -107,6 +115,35 @@ zend_class_entry *php_leveldb_iterator_class_entry;
 zend_class_entry *php_leveldb_snapshot_class_entry;
 
 /* Objects */
+typedef struct leveldb_async_job {
+	leveldb_writebatch_t *batch;
+	unsigned char sync;
+	struct leveldb_async_job *next;
+} leveldb_async_job;
+
+typedef struct leveldb_async_writer {
+	leveldb_t *db;
+	leveldb_async_job *head;
+	leveldb_async_job *tail;
+	size_t queued;
+	int busy;
+	int stopping;
+	char *last_err;
+#ifdef PHP_WIN32
+	CRITICAL_SECTION lock;
+	CONDITION_VARIABLE cv_work;
+	CONDITION_VARIABLE cv_space;
+	CONDITION_VARIABLE cv_idle;
+	HANDLE thread;
+#else
+	pthread_mutex_t lock;
+	pthread_cond_t cv_work;
+	pthread_cond_t cv_space;
+	pthread_cond_t cv_idle;
+	pthread_t thread;
+#endif
+} leveldb_async_writer;
+
 typedef struct {
 	leveldb_t *db;
 	/* default read options */
@@ -118,6 +155,8 @@ typedef struct {
 	/* custom comparator */
 	leveldb_comparator_t *comparator;
 	zend_string *callable_name;
+	/* optional lazy async FIFO writer */
+	leveldb_async_writer *async;
 	zend_object std;
 } leveldb_object;
 
@@ -161,9 +200,245 @@ typedef struct {
 #define LEVELDB_WRITE_BATCH_OBJ_FROM_ZOBJ(obj) LEVELDB_INTERNAL_OBJ_FROM_ZOBJ(leveldb_write_batch_object, obj)
 #define LEVELDB_ITERATOR_OBJ_FROM_ZOBJ(obj) LEVELDB_INTERNAL_OBJ_FROM_ZOBJ(leveldb_iterator_object, obj)
 
+static void php_leveldb_async_clone_put(void *state, const char *k, size_t klen, const char *v, size_t vlen)
+{
+	leveldb_writebatch_put((leveldb_writebatch_t *)state, k, klen, v, vlen);
+}
+
+static void php_leveldb_async_clone_del(void *state, const char *k, size_t klen)
+{
+	leveldb_writebatch_delete((leveldb_writebatch_t *)state, k, klen);
+}
+
+#ifdef PHP_WIN32
+static unsigned __stdcall php_leveldb_async_thread_main(void *arg)
+#else
+static void *php_leveldb_async_thread_main(void *arg)
+#endif
+{
+	leveldb_async_writer *w = (leveldb_async_writer *)arg;
+
+	for (;;) {
+		leveldb_async_job *job = NULL;
+
+#ifdef PHP_WIN32
+		EnterCriticalSection(&w->lock);
+		while (w->head == NULL && !w->stopping) {
+			SleepConditionVariableCS(&w->cv_work, &w->lock, INFINITE);
+		}
+		if (w->head == NULL && w->stopping) {
+			LeaveCriticalSection(&w->lock);
+			break;
+		}
+		job = w->head;
+		w->head = job->next;
+		if (w->head == NULL) {
+			w->tail = NULL;
+		}
+		w->queued--;
+		w->busy = 1;
+		WakeConditionVariable(&w->cv_space);
+		LeaveCriticalSection(&w->lock);
+#else
+		pthread_mutex_lock(&w->lock);
+		while (w->head == NULL && !w->stopping) {
+			pthread_cond_wait(&w->cv_work, &w->lock);
+		}
+		if (w->head == NULL && w->stopping) {
+			pthread_mutex_unlock(&w->lock);
+			break;
+		}
+		job = w->head;
+		w->head = job->next;
+		if (w->head == NULL) {
+			w->tail = NULL;
+		}
+		w->queued--;
+		w->busy = 1;
+		pthread_cond_signal(&w->cv_space);
+		pthread_mutex_unlock(&w->lock);
+#endif
+
+		char *err = NULL;
+		leveldb_writeoptions_t *wopts = leveldb_writeoptions_create();
+		leveldb_writeoptions_set_sync(wopts, job->sync);
+		leveldb_write(w->db, wopts, job->batch, &err);
+		leveldb_writeoptions_destroy(wopts);
+		leveldb_writebatch_destroy(job->batch);
+		free(job);
+
+#ifdef PHP_WIN32
+		EnterCriticalSection(&w->lock);
+		if (err != NULL) {
+			if (w->last_err == NULL) {
+				w->last_err = err;
+			} else {
+				leveldb_free(err);
+			}
+		}
+		w->busy = 0;
+		if (w->head == NULL) {
+			WakeAllConditionVariable(&w->cv_idle);
+		}
+		LeaveCriticalSection(&w->lock);
+#else
+		pthread_mutex_lock(&w->lock);
+		if (err != NULL) {
+			if (w->last_err == NULL) {
+				w->last_err = err;
+			} else {
+				leveldb_free(err);
+			}
+		}
+		w->busy = 0;
+		if (w->head == NULL) {
+			pthread_cond_broadcast(&w->cv_idle);
+		}
+		pthread_mutex_unlock(&w->lock);
+#endif
+	}
+
+#ifdef PHP_WIN32
+	return 0;
+#else
+	return NULL;
+#endif
+}
+
+static leveldb_async_writer *php_leveldb_async_start(leveldb_object *intern)
+{
+	if (intern->async != NULL) {
+		return intern->async;
+	}
+	leveldb_async_writer *w = (leveldb_async_writer *)calloc(1, sizeof(leveldb_async_writer));
+	if (w == NULL) {
+		return NULL;
+	}
+	w->db = intern->db;
+#ifdef PHP_WIN32
+	InitializeCriticalSection(&w->lock);
+	InitializeConditionVariable(&w->cv_work);
+	InitializeConditionVariable(&w->cv_space);
+	InitializeConditionVariable(&w->cv_idle);
+	uintptr_t h = _beginthreadex(NULL, 0, php_leveldb_async_thread_main, w, 0, NULL);
+	if (h == 0) {
+		DeleteCriticalSection(&w->lock);
+		free(w);
+		return NULL;
+	}
+	w->thread = (HANDLE)h;
+#else
+	if (pthread_mutex_init(&w->lock, NULL) != 0) {
+		free(w);
+		return NULL;
+	}
+	if (pthread_cond_init(&w->cv_work, NULL) != 0) {
+		pthread_mutex_destroy(&w->lock);
+		free(w);
+		return NULL;
+	}
+	if (pthread_cond_init(&w->cv_space, NULL) != 0) {
+		pthread_cond_destroy(&w->cv_work);
+		pthread_mutex_destroy(&w->lock);
+		free(w);
+		return NULL;
+	}
+	if (pthread_cond_init(&w->cv_idle, NULL) != 0) {
+		pthread_cond_destroy(&w->cv_space);
+		pthread_cond_destroy(&w->cv_work);
+		pthread_mutex_destroy(&w->lock);
+		free(w);
+		return NULL;
+	}
+	if (pthread_create(&w->thread, NULL, php_leveldb_async_thread_main, w) != 0) {
+		pthread_cond_destroy(&w->cv_idle);
+		pthread_cond_destroy(&w->cv_space);
+		pthread_cond_destroy(&w->cv_work);
+		pthread_mutex_destroy(&w->lock);
+		free(w);
+		return NULL;
+	}
+#endif
+	intern->async = w;
+	return w;
+}
+
+static int php_leveldb_async_flush(leveldb_object *intern, int throw_on_err)
+{
+	leveldb_async_writer *w = intern->async;
+	if (w == NULL) {
+		return SUCCESS;
+	}
+	char *err = NULL;
+#ifdef PHP_WIN32
+	EnterCriticalSection(&w->lock);
+	while (w->head != NULL || w->busy) {
+		SleepConditionVariableCS(&w->cv_idle, &w->lock, INFINITE);
+	}
+	err = w->last_err;
+	w->last_err = NULL;
+	LeaveCriticalSection(&w->lock);
+#else
+	pthread_mutex_lock(&w->lock);
+	while (w->head != NULL || w->busy) {
+		pthread_cond_wait(&w->cv_idle, &w->lock);
+	}
+	err = w->last_err;
+	w->last_err = NULL;
+	pthread_mutex_unlock(&w->lock);
+#endif
+	if (err != NULL) {
+		if (throw_on_err) {
+			zend_throw_exception(php_leveldb_ce_LevelDBException, err, 0);
+		}
+		leveldb_free(err);
+		return throw_on_err ? FAILURE : SUCCESS;
+	}
+	return SUCCESS;
+}
+
+static void php_leveldb_async_destroy(leveldb_object *intern)
+{
+	leveldb_async_writer *w = intern->async;
+	if (w == NULL) {
+		return;
+	}
+#ifdef PHP_WIN32
+	EnterCriticalSection(&w->lock);
+	w->stopping = 1;
+	WakeAllConditionVariable(&w->cv_work);
+	LeaveCriticalSection(&w->lock);
+	WaitForSingleObject(w->thread, INFINITE);
+	CloseHandle(w->thread);
+	DeleteCriticalSection(&w->lock);
+#else
+	pthread_mutex_lock(&w->lock);
+	w->stopping = 1;
+	pthread_cond_broadcast(&w->cv_work);
+	pthread_mutex_unlock(&w->lock);
+	pthread_join(w->thread, NULL);
+	pthread_cond_destroy(&w->cv_idle);
+	pthread_cond_destroy(&w->cv_space);
+	pthread_cond_destroy(&w->cv_work);
+	pthread_mutex_destroy(&w->lock);
+#endif
+	if (w->last_err != NULL) {
+		leveldb_free(w->last_err);
+	}
+	free(w);
+	intern->async = NULL;
+}
+
+#define LEVELDB_FLUSH_ASYNC(db_object) \
+	if (php_leveldb_async_flush((db_object), 1) != SUCCESS) { \
+		return; \
+	}
+
 void php_leveldb_object_free(zend_object *std)
 {
 	leveldb_object *obj = LEVELDB_OBJ_FROM_ZOBJ(std);
+
+	php_leveldb_async_destroy(obj);
 
 	if (obj->db) {
 		leveldb_close(obj->db);
@@ -274,6 +549,12 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_leveldb_write, 0, 0, 1)
 	ZEND_ARG_ARRAY_INFO(0, write_options, 0)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_INFO_EX(arginfo_leveldb_writeAsync, 0, 0, 1)
+	ZEND_ARG_OBJ_INFO(0, batch, LevelDBWriteBatch, 0)
+	ZEND_ARG_ARRAY_INFO(0, write_options, 0)
+	ZEND_ARG_TYPE_INFO(0, consume, _IS_BOOL, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_INFO_EX(arginfo_leveldb_getProperty, 0, 0, 1)
 	ZEND_ARG_TYPE_INFO(0, name, IS_STRING, 0)
 ZEND_END_ARG_INFO()
@@ -325,6 +606,8 @@ static zend_function_entry php_leveldb_class_methods[] = {
 	PHP_MALIAS(LevelDB,	put, set, arginfo_leveldb_set, ZEND_ACC_PUBLIC)
 	PHP_ME(LevelDB, delete, arginfo_leveldb_delete, ZEND_ACC_PUBLIC)
 	PHP_ME(LevelDB, write, arginfo_leveldb_write, ZEND_ACC_PUBLIC)
+	PHP_ME(LevelDB, writeAsync, arginfo_leveldb_writeAsync, ZEND_ACC_PUBLIC)
+	PHP_ME(LevelDB, flushAsync, arginfo_leveldb_void, ZEND_ACC_PUBLIC)
 	PHP_ME(LevelDB, getProperty, arginfo_leveldb_getProperty, ZEND_ACC_PUBLIC)
 	PHP_ME(LevelDB, getApproximateSizes, arginfo_leveldb_getApproximateSizes, ZEND_ACC_PUBLIC)
 	PHP_ME(LevelDB, compactRange, arginfo_leveldb_compactRange, ZEND_ACC_PUBLIC)
@@ -640,6 +923,7 @@ PHP_METHOD(LevelDB, __construct)
 	intern = LEVELDB_OBJ_FROM_ZV(getThis());
 
 	if (intern->db) {
+		php_leveldb_async_destroy(intern);
 		leveldb_close(intern->db);
 	}
 
@@ -682,6 +966,7 @@ PHP_METHOD(LevelDB, get)
 
 	intern = LEVELDB_OBJ_FROM_ZV(getThis());
 	LEVELDB_CHECK_DB_NOT_CLOSED(intern);
+	LEVELDB_FLUSH_ASYNC(intern);
 
 	readoptions = php_leveldb_get_readoptions(intern, readoptions_zv);
 	value = leveldb_get(intern->db, readoptions, key, key_len, &value_len, &err);
@@ -719,6 +1004,7 @@ PHP_METHOD(LevelDB, set)
 
 	intern = LEVELDB_OBJ_FROM_ZV(getThis());
 	LEVELDB_CHECK_DB_NOT_CLOSED(intern);
+	LEVELDB_FLUSH_ASYNC(intern);
 
 	writeoptions = php_leveldb_get_writeoptions(intern, writeoptions_zv);
 	leveldb_put(intern->db, writeoptions, key, key_len, value, value_len, &err);
@@ -749,6 +1035,7 @@ PHP_METHOD(LevelDB, delete)
 
 	intern = LEVELDB_OBJ_FROM_ZV(getThis());
 	LEVELDB_CHECK_DB_NOT_CLOSED(intern);
+	LEVELDB_FLUSH_ASYNC(intern);
 
 	writeoptions = php_leveldb_get_writeoptions(intern, writeoptions_zv);
 	leveldb_delete(intern->db, writeoptions, key, key_len, &err);
@@ -783,6 +1070,7 @@ PHP_METHOD(LevelDB, write)
 
 	intern = LEVELDB_OBJ_FROM_ZV(getThis());
 	LEVELDB_CHECK_DB_NOT_CLOSED(intern);
+	LEVELDB_FLUSH_ASYNC(intern);
 
 	writeoptions = php_leveldb_get_writeoptions(intern, writeoptions_zv);
 	write_batch_object = LEVELDB_WRITE_BATCH_OBJ_FROM_ZV(write_batch);
@@ -791,6 +1079,141 @@ PHP_METHOD(LevelDB, write)
 	leveldb_writeoptions_destroy(writeoptions);
 
 	LEVELDB_CHECK_ERROR(err);
+
+	RETURN_TRUE;
+}
+/*	}}} */
+
+/*	{{{ proto bool LevelDB::writeAsync(LevelDBWriteBatch $batch [, array $write_options [, bool $consume = false]])
+	Queues all operations in the write batch to be committed asynchronously in FIFO order */
+PHP_METHOD(LevelDB, writeAsync)
+{
+	zval *writeoptions_zv = NULL;
+	zval *write_batch;
+	zend_bool consume = 0;
+	leveldb_object *intern;
+	leveldb_write_batch_object *write_batch_object;
+	unsigned char sync_opt;
+
+	if (zend_parse_parameters(ZEND_NUM_ARGS(), "O|a!b",
+			&write_batch, php_leveldb_write_batch_class_entry, &writeoptions_zv, &consume) == FAILURE) {
+		return;
+	}
+
+	intern = LEVELDB_OBJ_FROM_ZV(getThis());
+	LEVELDB_CHECK_DB_NOT_CLOSED(intern);
+	write_batch_object = LEVELDB_WRITE_BATCH_OBJ_FROM_ZV(write_batch);
+
+	/* Custom PHP comparators cannot safely run on a non-PHP background thread. */
+	if (intern->comparator != NULL) {
+		char *err = NULL;
+		leveldb_writeoptions_t *wopts = php_leveldb_get_writeoptions(intern, writeoptions_zv);
+		leveldb_write(intern->db, wopts, write_batch_object->batch, &err);
+		leveldb_writeoptions_destroy(wopts);
+		if (consume) {
+			leveldb_writebatch_clear(write_batch_object->batch);
+		}
+		LEVELDB_CHECK_ERROR(err);
+		RETURN_TRUE;
+	}
+
+	sync_opt = intern->sync;
+	if (writeoptions_zv != NULL && Z_TYPE_P(writeoptions_zv) == IS_ARRAY) {
+		zval *val = zend_hash_str_find(Z_ARRVAL_P(writeoptions_zv), ZEND_STRL("sync"));
+		if (val != NULL) {
+			sync_opt = zend_is_true(val) ? 1 : 0;
+		}
+	}
+
+	leveldb_async_writer *w = php_leveldb_async_start(intern);
+	if (w == NULL) {
+		char *err = NULL;
+		leveldb_writeoptions_t *wopts = leveldb_writeoptions_create();
+		leveldb_writeoptions_set_sync(wopts, sync_opt);
+		leveldb_write(intern->db, wopts, write_batch_object->batch, &err);
+		leveldb_writeoptions_destroy(wopts);
+		if (consume) {
+			leveldb_writebatch_clear(write_batch_object->batch);
+		}
+		LEVELDB_CHECK_ERROR(err);
+		RETURN_TRUE;
+	}
+
+	leveldb_async_job *job = (leveldb_async_job *)malloc(sizeof(leveldb_async_job));
+	if (job == NULL) {
+		zend_throw_exception(php_leveldb_ce_LevelDBException, "Out of memory allocating async write job", 0);
+		return;
+	}
+
+	if (consume) {
+		leveldb_writebatch_t *fresh = leveldb_writebatch_create();
+		job->batch = write_batch_object->batch;
+		write_batch_object->batch = fresh;
+	} else {
+		job->batch = leveldb_writebatch_create();
+		leveldb_writebatch_iterate(write_batch_object->batch, job->batch, php_leveldb_async_clone_put, php_leveldb_async_clone_del);
+	}
+	job->sync = sync_opt;
+	job->next = NULL;
+
+	char *prev_err = NULL;
+#ifdef PHP_WIN32
+	EnterCriticalSection(&w->lock);
+	while (w->queued >= LEVELDB_ASYNC_MAX_QUEUED) {
+		SleepConditionVariableCS(&w->cv_space, &w->lock, INFINITE);
+	}
+	if (w->last_err != NULL) {
+		prev_err = w->last_err;
+		w->last_err = NULL;
+	}
+	if (w->tail != NULL) {
+		w->tail->next = job;
+	} else {
+		w->head = job;
+	}
+	w->tail = job;
+	w->queued++;
+	WakeConditionVariable(&w->cv_work);
+	LeaveCriticalSection(&w->lock);
+#else
+	pthread_mutex_lock(&w->lock);
+	while (w->queued >= LEVELDB_ASYNC_MAX_QUEUED) {
+		pthread_cond_wait(&w->cv_space, &w->lock);
+	}
+	if (w->last_err != NULL) {
+		prev_err = w->last_err;
+		w->last_err = NULL;
+	}
+	if (w->tail != NULL) {
+		w->tail->next = job;
+	} else {
+		w->head = job;
+	}
+	w->tail = job;
+	w->queued++;
+	pthread_cond_signal(&w->cv_work);
+	pthread_mutex_unlock(&w->lock);
+#endif
+
+	LEVELDB_CHECK_ERROR(prev_err);
+
+	RETURN_TRUE;
+}
+/*	}}} */
+
+/*	{{{ proto bool LevelDB::flushAsync()
+	Waits for all queued async writes to complete */
+PHP_METHOD(LevelDB, flushAsync)
+{
+	leveldb_object *intern;
+
+	if (zend_parse_parameters_none() == FAILURE) {
+		return;
+	}
+
+	intern = LEVELDB_OBJ_FROM_ZV(getThis());
+	LEVELDB_CHECK_DB_NOT_CLOSED(intern);
+	LEVELDB_FLUSH_ASYNC(intern);
 
 	RETURN_TRUE;
 }
@@ -810,6 +1233,7 @@ PHP_METHOD(LevelDB, getProperty)
 
 	intern = LEVELDB_OBJ_FROM_ZV(getThis());
 	LEVELDB_CHECK_DB_NOT_CLOSED(intern);
+	LEVELDB_FLUSH_ASYNC(intern);
 
 	property = leveldb_property_value(intern->db, (const char *)name);
 
@@ -836,6 +1260,7 @@ PHP_METHOD(LevelDB, compactRange)
 
 	intern = LEVELDB_OBJ_FROM_ZV(getThis());
 	LEVELDB_CHECK_DB_NOT_CLOSED(intern);
+	LEVELDB_FLUSH_ASYNC(intern);
 
 	leveldb_compact_range(intern->db, (const char *)start, (size_t)start_len, (const char *)limit, (size_t)limit_len);
 }
@@ -860,6 +1285,7 @@ PHP_METHOD(LevelDB, getApproximateSizes)
 
 	intern = LEVELDB_OBJ_FROM_ZV(getThis());
 	LEVELDB_CHECK_DB_NOT_CLOSED(intern);
+	LEVELDB_FLUSH_ASYNC(intern);
 
 	num_ranges = zend_hash_num_elements(Z_ARRVAL_P(start));
 
@@ -913,10 +1339,15 @@ PHP_METHOD(LevelDB, getApproximateSizes)
 	Close the opened db */
 PHP_METHOD(LevelDB, close)
 {
+	leveldb_object *intern;
+
 	if (zend_parse_parameters_none() == FAILURE) {
 		return;
 	}
-	/* NOOP and deprecated function */
+	intern = LEVELDB_OBJ_FROM_ZV(getThis());
+	if (intern->db != NULL) {
+		LEVELDB_FLUSH_ASYNC(intern);
+	}
 
 	RETURN_TRUE;
 }
@@ -1304,6 +1735,7 @@ PHP_METHOD(LevelDBIterator, __construct)
 	intern = LEVELDB_ITERATOR_OBJ_FROM_ZV(getThis());
 	db_obj = LEVELDB_OBJ_FROM_ZV(db_zv);
 	LEVELDB_CHECK_DB_NOT_CLOSED(db_obj);
+	LEVELDB_FLUSH_ASYNC(db_obj);
 
 	readoptions = php_leveldb_get_readoptions(db_obj, readoptions_zv);
 
@@ -1540,6 +1972,7 @@ PHP_METHOD(LevelDBSnapshot, __construct)
 	intern = LEVELDB_SNAPSHOT_OBJ_FROM_ZV(getThis());
 	db_obj = LEVELDB_OBJ_FROM_ZV(db_zv);
 	LEVELDB_CHECK_DB_NOT_CLOSED(db_obj);
+	LEVELDB_FLUSH_ASYNC(db_obj);
 
 	intern->snapshot = (leveldb_snapshot_t *)leveldb_create_snapshot(db_obj->db);
 

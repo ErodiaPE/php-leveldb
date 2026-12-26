@@ -80,6 +80,25 @@ class LevelDB{
 	public function write(LevelDBWriteBatch $batch, array $write_options = []){}
 
 	/**
+	 * Queues the write batch to be executed asynchronously on a dedicated FIFO background thread.
+	 * All reads, sync writes, iterators, snapshots and close() automatically flush pending writes first.
+	 *
+	 * @param LevelDBWriteBatch $batch
+	 * @param array             $write_options
+	 * @param bool              $consume If true, transfers ownership of $batch operations in O(1) and resets $batch.
+	 *
+	 * @return bool
+	 */
+	public function writeAsync(LevelDBWriteBatch $batch, array $write_options = [], bool $consume = false){}
+
+	/**
+	 * Waits for all queued async writes to complete and throws if any async write failed.
+	 *
+	 * @return bool
+	 */
+	public function flushAsync(){}
+
+	/**
 	 * Valid properties:
 	 * - leveldb.stats: returns the status of the entire db
 	 * - leveldb.num-files-at-level: returns the number of files for each level. For example, you can use leveldb.num-files-at-level0 the number of files for zero level.

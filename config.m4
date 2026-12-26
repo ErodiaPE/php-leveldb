@@ -52,6 +52,7 @@ if test "$PHP_LEVELDB" != "no"; then
   # --with-leveldb -> check for lib and symbol presence
   LIBNAME=leveldb
   PHP_ADD_LIBRARY_WITH_PATH($LIBNAME, $LEVELDB_LIB_DIR, LEVELDB_SHARED_LIBADD)
+  PHP_ADD_LIBRARY(pthread, 1, LEVELDB_SHARED_LIBADD)
   
   PHP_SUBST(LEVELDB_SHARED_LIBADD)
 

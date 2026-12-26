@@ -21,7 +21,7 @@
 #ifndef PHP_LEVELDB_H
 #define PHP_LEVELDB_H
 
-#define PHP_LEVELDB_VERSION "0.3.1"
+#define PHP_LEVELDB_VERSION "0.4.0"
 
 extern zend_module_entry leveldb_module_entry;
 #define phpext_leveldb_ptr &leveldb_module_entry
@@ -46,6 +46,8 @@ PHP_METHOD(LevelDB, set);
 PHP_METHOD(LevelDB, put);
 PHP_METHOD(LevelDB, delete);
 PHP_METHOD(LevelDB, write);
+PHP_METHOD(LevelDB, writeAsync);
+PHP_METHOD(LevelDB, flushAsync);
 PHP_METHOD(LevelDB, getProperty);
 PHP_METHOD(LevelDB, close);
 PHP_METHOD(LevelDB, getApproximateSizes);
