@@ -40,6 +40,16 @@ var_dump($db->flushAsync());
 $it = $db->getIterator();
 $it->seek("z_last");
 var_dump($it->valid() && $it->key() === "z_last" && $it->current() === "ok");
+
+// 4. Unconstructed write batch must throw LevelDBException cleanly instead of crashing
+$uninit = (new ReflectionClass(LevelDBWriteBatch::class))->newInstanceWithoutConstructor();
+try {
+	$db->writeAsync($uninit, [], true);
+	echo "FAIL uninit\n";
+} catch (LevelDBException $e) {
+	echo "uninit:ok\n";
+}
+var_dump(defined("LEVELDB_HAS_ASYNC_WRITE") && LEVELDB_HAS_ASYNC_WRITE === 1);
 unset($it, $db);
 ?>
 --CLEAN--
@@ -54,4 +64,6 @@ bool(true)
 bool(true)
 bool(true)
 bool(true)
+bool(true)
+uninit:ok
 bool(true)
