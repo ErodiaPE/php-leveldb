@@ -41,7 +41,7 @@ class LevelDB{
 
 	/**
 	 * @param string $key
-	 * @param array  $read_options
+	 * @param array  $read_options 'wait_async' => false skips waiting for writeAsync(). Only use it for keys which aren't being written.
 	 *
 	 * @return string|bool
 	 */
@@ -94,9 +94,21 @@ class LevelDB{
 	/**
 	 * Waits for all queued async writes to complete and throws if any async write failed.
 	 *
+	 * @param bool $wait if false, returns false immediately when there are unfinished writes
+	 *
 	 * @return bool
 	 */
-	public function flushAsync(){}
+	public function flushAsync(bool $wait = true){}
+
+	/**
+	 * Loads the blocks of all keys starting with the given prefixes into the block cache, in the background.
+	 * Reads never wait for it. Requires block caching, which is enabled by default.
+	 *
+	 * @param string[] $prefixes 1 to 32 bytes each
+	 *
+	 * @return int number of accepted prefixes, the others are dropped if more than 1024 are waiting
+	 */
+	public function prefetchAsync(array $prefixes){}
 
 	/**
 	 * Valid properties:

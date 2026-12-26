@@ -36,7 +36,7 @@
 #include <pthread.h>
 #endif
 
-#define LEVELDB_ASYNC_MAX_QUEUED 256
+#define LEVELDB_ASYNC_MAX_QUEUED 1024
 
 #define LEVELDB_CHECK_OPEN_BASEDIR(file) \
 	if (php_check_open_basedir((file))){ \
@@ -144,6 +144,40 @@ typedef struct leveldb_async_writer {
 #endif
 } leveldb_async_writer;
 
+/* Background reader which only fills the block cache. It never returns data, so reads don't have to wait for it. */
+#define LEVELDB_PREFETCH_MAX_QUEUED 1024
+#define LEVELDB_PREFETCH_MAX_PREFIX 32
+
+#ifdef PHP_WIN32
+#define PREFETCH_LOCK(p) EnterCriticalSection(&(p)->lock)
+#define PREFETCH_UNLOCK(p) LeaveCriticalSection(&(p)->lock)
+#define PREFETCH_WAIT(p) SleepConditionVariableCS(&(p)->cv_work, &(p)->lock, INFINITE)
+#define PREFETCH_WAKE(p) WakeConditionVariable(&(p)->cv_work)
+#else
+#define PREFETCH_LOCK(p) pthread_mutex_lock(&(p)->lock)
+#define PREFETCH_UNLOCK(p) pthread_mutex_unlock(&(p)->lock)
+#define PREFETCH_WAIT(p) pthread_cond_wait(&(p)->cv_work, &(p)->lock)
+#define PREFETCH_WAKE(p) pthread_cond_signal(&(p)->cv_work)
+#endif
+
+typedef struct leveldb_prefetcher {
+	leveldb_t *db;
+	char prefixes[LEVELDB_PREFETCH_MAX_QUEUED][LEVELDB_PREFETCH_MAX_PREFIX];
+	unsigned char lengths[LEVELDB_PREFETCH_MAX_QUEUED];
+	size_t head;
+	size_t queued;
+	int stopping;
+#ifdef PHP_WIN32
+	CRITICAL_SECTION lock;
+	CONDITION_VARIABLE cv_work;
+	HANDLE thread;
+#else
+	pthread_mutex_t lock;
+	pthread_cond_t cv_work;
+	pthread_t thread;
+#endif
+} leveldb_prefetcher;
+
 typedef struct {
 	leveldb_t *db;
 	/* default read options */
@@ -157,6 +191,8 @@ typedef struct {
 	zend_string *callable_name;
 	/* optional lazy async FIFO writer */
 	leveldb_async_writer *async;
+	/* optional lazy block cache reader */
+	leveldb_prefetcher *prefetcher;
 	zend_object std;
 } leveldb_object;
 
@@ -363,6 +399,26 @@ static leveldb_async_writer *php_leveldb_async_start(leveldb_object *intern)
 	return w;
 }
 
+/* Returns whether no async write is waiting or running. Never blocks. */
+static int php_leveldb_async_is_idle(leveldb_object *intern)
+{
+	leveldb_async_writer *w = intern->async;
+	int idle;
+	if (w == NULL) {
+		return 1;
+	}
+#ifdef PHP_WIN32
+	EnterCriticalSection(&w->lock);
+	idle = w->head == NULL && !w->busy;
+	LeaveCriticalSection(&w->lock);
+#else
+	pthread_mutex_lock(&w->lock);
+	idle = w->head == NULL && !w->busy;
+	pthread_mutex_unlock(&w->lock);
+#endif
+	return idle;
+}
+
 static int php_leveldb_async_flush(leveldb_object *intern, int throw_on_err)
 {
 	leveldb_async_writer *w = intern->async;
@@ -395,6 +451,114 @@ static int php_leveldb_async_flush(leveldb_object *intern, int throw_on_err)
 		return throw_on_err ? FAILURE : SUCCESS;
 	}
 	return SUCCESS;
+}
+
+#ifdef PHP_WIN32
+static unsigned __stdcall php_leveldb_prefetch_thread_main(void *arg)
+#else
+static void *php_leveldb_prefetch_thread_main(void *arg)
+#endif
+{
+	leveldb_prefetcher *p = (leveldb_prefetcher *)arg;
+	leveldb_readoptions_t *readoptions = leveldb_readoptions_create();
+	char prefix[LEVELDB_PREFETCH_MAX_PREFIX];
+	size_t prefix_len;
+
+	PREFETCH_LOCK(p);
+	for (;;) {
+		while (p->queued == 0 && !p->stopping) {
+			PREFETCH_WAIT(p);
+		}
+		if (p->stopping) {
+			break;
+		}
+		prefix_len = p->lengths[p->head];
+		memcpy(prefix, p->prefixes[p->head], prefix_len);
+		p->head = (p->head + 1) % LEVELDB_PREFETCH_MAX_QUEUED;
+		p->queued--;
+		PREFETCH_UNLOCK(p);
+
+		/* Moving through the keys loads and decompresses their blocks. Errors are reported by the real read. */
+		leveldb_iterator_t *it = leveldb_create_iterator(p->db, readoptions);
+		for (leveldb_iter_seek(it, prefix, prefix_len); leveldb_iter_valid(it); leveldb_iter_next(it)) {
+			size_t key_len;
+			const char *key = leveldb_iter_key(it, &key_len);
+			if (key_len < prefix_len || memcmp(key, prefix, prefix_len) != 0) {
+				break;
+			}
+		}
+		leveldb_iter_destroy(it);
+
+		PREFETCH_LOCK(p);
+	}
+	PREFETCH_UNLOCK(p);
+	leveldb_readoptions_destroy(readoptions);
+	return 0;
+}
+
+static leveldb_prefetcher *php_leveldb_prefetch_start(leveldb_object *intern)
+{
+	leveldb_prefetcher *p;
+	if (intern->prefetcher != NULL) {
+		return intern->prefetcher;
+	}
+	p = (leveldb_prefetcher *)calloc(1, sizeof(leveldb_prefetcher));
+	if (p == NULL) {
+		return NULL;
+	}
+	p->db = intern->db;
+#ifdef PHP_WIN32
+	InitializeCriticalSection(&p->lock);
+	InitializeConditionVariable(&p->cv_work);
+	p->thread = (HANDLE)_beginthreadex(NULL, 0, php_leveldb_prefetch_thread_main, p, 0, NULL);
+	if (p->thread == 0) {
+		DeleteCriticalSection(&p->lock);
+		free(p);
+		return NULL;
+	}
+#else
+	if (pthread_mutex_init(&p->lock, NULL) != 0) {
+		free(p);
+		return NULL;
+	}
+	if (pthread_cond_init(&p->cv_work, NULL) != 0) {
+		pthread_mutex_destroy(&p->lock);
+		free(p);
+		return NULL;
+	}
+	if (pthread_create(&p->thread, NULL, php_leveldb_prefetch_thread_main, p) != 0) {
+		pthread_cond_destroy(&p->cv_work);
+		pthread_mutex_destroy(&p->lock);
+		free(p);
+		return NULL;
+	}
+#endif
+	intern->prefetcher = p;
+	return p;
+}
+
+/* Must be called before the database is closed. Discards the remaining requests. */
+static void php_leveldb_prefetch_destroy(leveldb_object *intern)
+{
+	leveldb_prefetcher *p = intern->prefetcher;
+	if (p == NULL) {
+		return;
+	}
+	PREFETCH_LOCK(p);
+	p->stopping = 1;
+	PREFETCH_WAKE(p);
+	PREFETCH_UNLOCK(p);
+#ifdef PHP_WIN32
+	WaitForSingleObject(p->thread, INFINITE);
+	CloseHandle(p->thread);
+	DeleteCriticalSection(&p->lock);
+#else
+	pthread_join(p->thread, NULL);
+	pthread_cond_destroy(&p->cv_work);
+	pthread_mutex_destroy(&p->lock);
+#endif
+	free(p);
+	intern->prefetcher = NULL;
 }
 
 static void php_leveldb_async_destroy(leveldb_object *intern)
@@ -438,6 +602,7 @@ void php_leveldb_object_free(zend_object *std)
 {
 	leveldb_object *obj = LEVELDB_OBJ_FROM_ZOBJ(std);
 
+	php_leveldb_prefetch_destroy(obj);
 	php_leveldb_async_destroy(obj);
 
 	if (obj->db) {
@@ -555,6 +720,14 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_leveldb_writeAsync, 0, 0, 1)
 	ZEND_ARG_TYPE_INFO(0, consume, _IS_BOOL, 0)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_INFO_EX(arginfo_leveldb_flushAsync, 0, 0, 0)
+	ZEND_ARG_TYPE_INFO(0, wait, _IS_BOOL, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_leveldb_prefetchAsync, 0, 0, 1)
+	ZEND_ARG_ARRAY_INFO(0, prefixes, 0)
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_INFO_EX(arginfo_leveldb_getProperty, 0, 0, 1)
 	ZEND_ARG_TYPE_INFO(0, name, IS_STRING, 0)
 ZEND_END_ARG_INFO()
@@ -607,7 +780,8 @@ static zend_function_entry php_leveldb_class_methods[] = {
 	PHP_ME(LevelDB, delete, arginfo_leveldb_delete, ZEND_ACC_PUBLIC)
 	PHP_ME(LevelDB, write, arginfo_leveldb_write, ZEND_ACC_PUBLIC)
 	PHP_ME(LevelDB, writeAsync, arginfo_leveldb_writeAsync, ZEND_ACC_PUBLIC)
-	PHP_ME(LevelDB, flushAsync, arginfo_leveldb_void, ZEND_ACC_PUBLIC)
+	PHP_ME(LevelDB, flushAsync, arginfo_leveldb_flushAsync, ZEND_ACC_PUBLIC)
+	PHP_ME(LevelDB, prefetchAsync, arginfo_leveldb_prefetchAsync, ZEND_ACC_PUBLIC)
 	PHP_ME(LevelDB, getProperty, arginfo_leveldb_getProperty, ZEND_ACC_PUBLIC)
 	PHP_ME(LevelDB, getApproximateSizes, arginfo_leveldb_getApproximateSizes, ZEND_ACC_PUBLIC)
 	PHP_ME(LevelDB, compactRange, arginfo_leveldb_compactRange, ZEND_ACC_PUBLIC)
@@ -851,6 +1025,9 @@ static inline void php_leveldb_set_readoptions(leveldb_object *intern, zval *opt
 	zval *value;
 	HashTable *ht;
 
+	intern->verify_check_sum = 0;
+	intern->fill_cache = 1; /* same default as LevelDB and the documentation */
+
 	if (options_zv == NULL) {
 		return;
 	}
@@ -923,6 +1100,7 @@ PHP_METHOD(LevelDB, __construct)
 	intern = LEVELDB_OBJ_FROM_ZV(getThis());
 
 	if (intern->db) {
+		php_leveldb_prefetch_destroy(intern);
 		php_leveldb_async_destroy(intern);
 		leveldb_close(intern->db);
 		intern->db = NULL;
@@ -963,6 +1141,7 @@ PHP_METHOD(LevelDB, get)
 	size_t key_len;
 	size_t value_len;
 	zval *readoptions_zv = NULL;
+	zval *wait_zv;
 
 	char *err = NULL;
 	leveldb_readoptions_t *readoptions;
@@ -975,7 +1154,10 @@ PHP_METHOD(LevelDB, get)
 
 	intern = LEVELDB_OBJ_FROM_ZV(getThis());
 	LEVELDB_CHECK_DB_NOT_CLOSED(intern);
-	LEVELDB_FLUSH_ASYNC(intern);
+	if (readoptions_zv == NULL || Z_TYPE_P(readoptions_zv) != IS_ARRAY
+		|| (wait_zv = zend_hash_str_find(Z_ARRVAL_P(readoptions_zv), ZEND_STRL("wait_async"))) == NULL || zend_is_true(wait_zv)) {
+		LEVELDB_FLUSH_ASYNC(intern);
+	}
 
 	readoptions = php_leveldb_get_readoptions(intern, readoptions_zv);
 	value = leveldb_get(intern->db, readoptions, key, key_len, &value_len, &err);
@@ -1228,21 +1410,75 @@ PHP_METHOD(LevelDB, writeAsync)
 }
 /*	}}} */
 
-/*	{{{ proto bool LevelDB::flushAsync()
-	Waits for all queued async writes to complete */
+/*	{{{ proto bool LevelDB::flushAsync([bool $wait = true])
+	Waits for all queued async writes to complete. If $wait is false, returns false when there are unfinished writes */
 PHP_METHOD(LevelDB, flushAsync)
 {
 	leveldb_object *intern;
+	zend_bool wait = 1;
 
-	if (zend_parse_parameters_none() == FAILURE) {
+	if (zend_parse_parameters(ZEND_NUM_ARGS(), "|b", &wait) == FAILURE) {
 		return;
 	}
 
 	intern = LEVELDB_OBJ_FROM_ZV(getThis());
 	LEVELDB_CHECK_DB_NOT_CLOSED(intern);
+	if (!wait && !php_leveldb_async_is_idle(intern)) {
+		RETURN_FALSE;
+	}
 	LEVELDB_FLUSH_ASYNC(intern);
 
 	RETURN_TRUE;
+}
+/*	}}} */
+
+/*	{{{ proto int LevelDB::prefetchAsync(array $prefixes)
+	Loads the blocks of all keys starting with the given prefixes into the block cache, in the background.
+	Returns the number of accepted prefixes. The others are dropped if the queue is full. */
+PHP_METHOD(LevelDB, prefetchAsync)
+{
+	zval *prefixes_zv, *value;
+	leveldb_object *intern;
+	leveldb_prefetcher *p;
+	zend_long accepted = 0;
+
+	if (zend_parse_parameters(ZEND_NUM_ARGS(), "a", &prefixes_zv) == FAILURE) {
+		return;
+	}
+
+	intern = LEVELDB_OBJ_FROM_ZV(getThis());
+	LEVELDB_CHECK_DB_NOT_CLOSED(intern);
+
+	ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(prefixes_zv), value) {
+		ZVAL_DEREF(value);
+		if (Z_TYPE_P(value) != IS_STRING || Z_STRLEN_P(value) == 0 || Z_STRLEN_P(value) > LEVELDB_PREFETCH_MAX_PREFIX) {
+			zend_throw_exception(php_leveldb_ce_LevelDBException, "Prefixes must be strings of 1 to 32 bytes", 0);
+			return;
+		}
+	} ZEND_HASH_FOREACH_END();
+
+	/* Custom PHP comparators cannot safely run on a non-PHP background thread. */
+	if (intern->comparator != NULL || zend_hash_num_elements(Z_ARRVAL_P(prefixes_zv)) == 0 || (p = php_leveldb_prefetch_start(intern)) == NULL) {
+		RETURN_LONG(0);
+	}
+
+	PREFETCH_LOCK(p);
+	ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(prefixes_zv), value) {
+		size_t slot;
+		if (p->queued >= LEVELDB_PREFETCH_MAX_QUEUED) {
+			break;
+		}
+		ZVAL_DEREF(value);
+		slot = (p->head + p->queued) % LEVELDB_PREFETCH_MAX_QUEUED;
+		memcpy(p->prefixes[slot], Z_STRVAL_P(value), Z_STRLEN_P(value));
+		p->lengths[slot] = (unsigned char)Z_STRLEN_P(value);
+		p->queued++;
+		accepted++;
+	} ZEND_HASH_FOREACH_END();
+	PREFETCH_WAKE(p);
+	PREFETCH_UNLOCK(p);
+
+	RETURN_LONG(accepted);
 }
 /*	}}} */
 
